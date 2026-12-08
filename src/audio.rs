@@ -1,13 +1,20 @@
 use std::f64::consts::PI;
 
+use std::time::{Duration, Instant};
+
 use sdl2::audio::{AudioQueue, AudioSpecDesired};
 use sdl2::AudioSubsystem;
 
+use crate::config::{self, ConfigVal};
+
 pub struct SoundSystem {
     queue: Option<AudioQueue<i16>>,
+    pub muted: bool,
+    playing_until: Option<Instant>,
     nav_tick: Vec<i16>,
     launch_confirm: Vec<i16>,
     details_confirm: Vec<i16>,
+    toggle_blip: Vec<i16>,
     back_thud: Vec<i16>,
 }
 
@@ -20,17 +27,50 @@ impl SoundSystem {
                 samples: Some(512),
             };
             let q = sub.open_queue::<i16, _>(None, &spec).ok()?;
-            q.resume();
+            q.pause();
             Some(q)
         });
 
         Self {
             queue,
-            nav_tick: Self::synth_sine(22050, 0.03, 320.0, 320.0, 0.12, 0.5),
-            launch_confirm: Self::synth_sine(22050, 0.25, 440.0, 880.0, 0.18, 0.3),
-            details_confirm: Self::synth_sine(22050, 0.10, 180.0, 180.0, 0.12, 0.5),
-            back_thud: Self::synth_sine(22050, 0.15, 150.0, 150.0, 0.15, 0.6),
+            muted: config::get_bool("general", "muted"),
+            playing_until: None,
+            nav_tick: Self::synth_sine(22050, 0.028, 340.0, 340.0, 0.10, 0.55),
+            launch_confirm: Self::synth_sine(22050, 0.22, 440.0, 880.0, 0.16, 0.35),
+            details_confirm: Self::synth_sine(22050, 0.085, 220.0, 260.0, 0.11, 0.5),
+            toggle_blip: Self::synth_sine(22050, 0.055, 520.0, 660.0, 0.10, 0.5),
+            back_thud: Self::synth_sine(22050, 0.12, 170.0, 120.0, 0.13, 0.6),
         }
+    }
+
+    pub fn update(&mut self) {
+        if let Some(until) = self.playing_until {
+            if Instant::now() >= until {
+                if let Some(ref q) = self.queue {
+                    if q.size() == 0 {
+                        q.pause();
+                        self.playing_until = None;
+                    }
+                } else {
+                    self.playing_until = None;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_mute(&mut self) -> bool {
+        self.muted = !self.muted;
+        config::set_val("general", "muted", ConfigVal::Bool(self.muted));
+        if self.muted {
+            if let Some(ref q) = self.queue {
+                q.clear();
+                q.pause();
+            }
+            self.playing_until = None;
+        } else {
+            self.play_toggle();
+        }
+        self.muted
     }
 
     fn synth_sine(
@@ -45,18 +85,23 @@ impl SoundSystem {
         if n == 0 {
             return Vec::new();
         }
+        let attack_len = ((sample_rate as f64) * 0.003).max(1.0) as usize;
         let fade_len = ((n as f64) * fade_ratio) as usize;
         let fade_start = n.saturating_sub(fade_len);
         let mut out = Vec::with_capacity(n);
+        let mut phase = 0.0f64;
         for i in 0..n {
-            let t = (i as f64) / (sample_rate as f64);
             let frac = if n > 1 {
                 (i as f64) / ((n - 1) as f64)
             } else {
                 0.0
             };
             let freq = freq_start + (freq_end - freq_start) * frac;
-            let mut sample = (2.0 * PI * freq * t).sin() * amp;
+            phase += 2.0 * PI * freq / (sample_rate as f64);
+            let mut sample = phase.sin() * amp;
+            if i < attack_len {
+                sample *= (i as f64) / (attack_len as f64);
+            }
             if i >= fade_start && fade_len > 1 {
                 let fade_idx = i - fade_start;
                 let fade = 1.0 - (fade_idx as f64) / ((fade_len - 1) as f64);
@@ -67,26 +112,43 @@ impl SoundSystem {
         out
     }
 
-    fn play(&self, buf: &[i16]) {
+    fn play(&mut self, buf: &[i16]) {
+        if self.muted {
+            return;
+        }
         if let Some(ref q) = self.queue {
-            q.clear();
+            if q.size() > (buf.len() * 4) as u32 {
+                q.clear();
+            }
+            q.resume();
             let _ = q.queue_audio(buf);
+            let dur_ms = ((buf.len() as u64) * 1000 / 22050) + 120;
+            self.playing_until = Some(Instant::now() + Duration::from_millis(dur_ms));
         }
     }
 
-    pub fn play_nav(&self) {
-        self.play(&self.nav_tick);
+    pub fn play_nav(&mut self) {
+        let buf = self.nav_tick.clone();
+        self.play(&buf);
     }
 
-    pub fn play_launch(&self) {
-        self.play(&self.launch_confirm);
+    pub fn play_launch(&mut self) {
+        let buf = self.launch_confirm.clone();
+        self.play(&buf);
     }
 
-    pub fn play_details_confirm(&self) {
-        self.play(&self.details_confirm);
+    pub fn play_details_confirm(&mut self) {
+        let buf = self.details_confirm.clone();
+        self.play(&buf);
     }
 
-    pub fn play_back(&self) {
-        self.play(&self.back_thud);
+    pub fn play_toggle(&mut self) {
+        let buf = self.toggle_blip.clone();
+        self.play(&buf);
+    }
+
+    pub fn play_back(&mut self) {
+        let buf = self.back_thud.clone();
+        self.play(&buf);
     }
 }

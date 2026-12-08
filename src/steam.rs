@@ -285,7 +285,7 @@ fn load_shortcuts(steam_root: &Path, playtimes: &HashMap<String, (i64, i64)>) ->
                 .get_ci("IsHidden")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            if is_hid != 0 && !hidden::is_hidden(&slug) {
+            if is_hid != 0 && !hidden::is_hidden(&slug) && !hidden::was_manually_unhidden(&slug) {
                 hidden::hide(&slug);
             }
 
@@ -410,7 +410,7 @@ pub fn import_games() -> Vec<Game> {
             if name.is_empty() || appid == "228980" || appid == "1070560" {
                 continue;
             }
-            if !matches!(state, 4 | 6 | 1030) {
+            if (state & 4) == 0 {
                 continue;
             }
             if SKIP_PREFIXES.iter().any(|p| name.starts_with(p)) {

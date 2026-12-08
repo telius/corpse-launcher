@@ -3,12 +3,101 @@ use std::sync::{LazyLock, Mutex};
 
 use crate::config;
 use crate::game::{Game, Platform};
+use crate::igdb;
+use crate::lichii;
 use crate::lutris;
 use crate::steam;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortMode {
+    Name,
+    LastPlayed,
+    Playtime,
+    Year,
+}
+
+impl SortMode {
+    pub fn from_config() -> Self {
+        match config::get_str("general", "sort_by").as_str() {
+            "last_played" => SortMode::LastPlayed,
+            "playtime" => SortMode::Playtime,
+            "year" => SortMode::Year,
+            _ => SortMode::Name,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SortMode::Name => "name",
+            SortMode::LastPlayed => "last_played",
+            SortMode::Playtime => "playtime",
+            SortMode::Year => "year",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            SortMode::Name => "A-Z",
+            SortMode::LastPlayed => "Recent",
+            SortMode::Playtime => "Playtime",
+            SortMode::Year => "Year",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            SortMode::Name => SortMode::LastPlayed,
+            SortMode::LastPlayed => SortMode::Playtime,
+            SortMode::Playtime => SortMode::Year,
+            SortMode::Year => SortMode::Name,
+        }
+    }
+}
+
+pub fn effective_year(g: &Game) -> i64 {
+    let mut y = g.year;
+    if let Some(meta) = igdb::get_cached_metadata(&g.slug) {
+        if let Some(ry) = meta.release_year {
+            if y.is_none() || y == Some(1996) {
+                y = Some(ry);
+            }
+        }
+    }
+    y.unwrap_or(0)
+}
+
+pub fn sort_games_by(games: &mut [Game], mode: SortMode) {
+    match mode {
+        SortMode::Playtime => {
+            games.sort_by(|a, b| {
+                b.playtime_minutes
+                    .cmp(&a.playtime_minutes)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        SortMode::LastPlayed => {
+            games.sort_by(|a, b| {
+                b.last_played
+                    .cmp(&a.last_played)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        SortMode::Year => {
+            games.sort_by(|a, b| {
+                effective_year(b)
+                    .cmp(&effective_year(a))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        SortMode::Name => {
+            games.sort_by_cached_key(|g| g.name.to_lowercase());
+        }
+    }
+}
+
 static LIBRARY_CACHE: LazyLock<Mutex<Option<Vec<Game>>>> = LazyLock::new(|| Mutex::new(None));
 
-fn merge(steam_games: Vec<Game>, lutris_games: Vec<Game>) -> Vec<Game> {
+fn merge(steam_games: Vec<Game>, lutris_games: Vec<Game>, lichii_games: Vec<Game>) -> Vec<Game> {
     let mut result: HashMap<String, Game> = HashMap::new();
     let mut steam_by_appid: HashMap<String, Game> = HashMap::new();
     for g in &steam_games {
@@ -86,22 +175,18 @@ fn merge(steam_games: Vec<Game>, lutris_games: Vec<Game>) -> Vec<Game> {
         result.insert(lg.slug.clone(), lg);
     }
 
+    for lg in lichii_games {
+        if result.contains_key(&lg.slug) {
+            continue;
+        }
+        result.insert(lg.slug.clone(), lg);
+    }
+
     result.into_values().collect()
 }
 
 fn sort_games(mut games: Vec<Game>) -> Vec<Game> {
-    let sort_by = config::get_str("general", "sort_by");
-    match sort_by.as_str() {
-        "playtime" => {
-            games.sort_by(|a, b| b.playtime_minutes.cmp(&a.playtime_minutes));
-        }
-        "last_played" => {
-            games.sort_by(|a, b| b.last_played.cmp(&a.last_played));
-        }
-        _ => {
-            games.sort_by_cached_key(|g| g.name.to_lowercase());
-        }
-    }
+    sort_games_by(&mut games, SortMode::from_config());
     games
 }
 
@@ -120,8 +205,11 @@ pub fn load(force: bool) -> Vec<Game> {
     println!("[library] Importing Lutris games...");
     let lutris_games = lutris::import_games();
 
+    println!("[library] Importing Lichii games...");
+    let lichii_games = lichii::import_games();
+
     println!("[library] Merging libraries...");
-    let merged = merge(steam_games, lutris_games);
+    let merged = merge(steam_games, lutris_games, lichii_games);
     let sorted = sort_games(merged);
 
     println!("[library] Total unique games: {}", sorted.len());

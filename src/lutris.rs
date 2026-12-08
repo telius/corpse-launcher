@@ -146,7 +146,7 @@ fn import_from_pga(db_path: &Path) -> Vec<Game> {
             row.get::<_, Option<String>>(2)?.unwrap_or_default(),
             row.get::<_, Option<String>>(3)?.unwrap_or_default(),
             row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            row.get::<_, Option<f64>>(5)?.unwrap_or(0.0) as i64,
+            (row.get::<_, Option<f64>>(5)?.unwrap_or(0.0) * 60.0).round() as i64,
             row.get::<_, Option<i64>>(6)?.unwrap_or(0),
             row.get::<_, Option<i64>>(7)?,
             row.get::<_, Option<String>>(9)?.unwrap_or_default(),

@@ -6,20 +6,27 @@ use std::sync::{LazyLock, RwLock};
 pub type ColorTuple = (u8, u8, u8);
 
 pub const BG: ColorTuple = (0, 0, 0);
-pub const BG_DEEP: ColorTuple = (0, 0, 0);
-pub const BG_PANEL: ColorTuple = (22, 22, 26);
-pub const BG_CARD: ColorTuple = (22, 22, 26);
+pub const BG_PANEL: ColorTuple = (10, 10, 15);
+pub const BG_CARD: ColorTuple = (14, 14, 20);
+pub const BG_ELEVATED: ColorTuple = (20, 20, 30);
 
-pub const VIOLET: ColorTuple = (102, 0, 255);
-pub const MAGENTA: ColorTuple = (255, 0, 255);
+pub const VIOLET: ColorTuple = (140, 77, 255);
+pub const VIOLET_DARK: ColorTuple = (102, 0, 255);
+pub const MAGENTA: ColorTuple = (255, 68, 136);
 pub const CYAN: ColorTuple = (0, 255, 255);
-pub const WHITE: ColorTuple = (240, 240, 255);
-pub const GREY: ColorTuple = (100, 80, 140);
+pub const GREEN: ColorTuple = (0, 255, 102);
+pub const GOLD: ColorTuple = (255, 204, 77);
+pub const WHITE: ColorTuple = (244, 246, 251);
+pub const GREY: ColorTuple = (159, 167, 194);
+pub const GREY_DIM: ColorTuple = (112, 120, 148);
 pub const BORDER_BG: ColorTuple = (0, 0, 0);
 
 pub const BADGE_STEAM: ColorTuple = (102, 192, 234);
 pub const BADGE_LUTRIS: ColorTuple = (255, 167, 38);
 pub const BADGE_BN: ColorTuple = (0, 164, 255);
+pub const BADGE_LICHII: ColorTuple = (255, 76, 98);
+pub const BADGE_GOG: ColorTuple = (182, 120, 255);
+pub const BADGE_EPIC: ColorTuple = (200, 205, 220);
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -80,6 +87,14 @@ pub fn lutris_games_dir2() -> PathBuf {
     home_dir().join(".config").join("lutris").join("games")
 }
 
+pub fn lichii_config_dir() -> PathBuf {
+    home_dir().join(".config").join("lichii")
+}
+
+pub fn lichii_default_games_dir() -> PathBuf {
+    home_dir().join("Games").join("lichii").join("Games")
+}
+
 #[derive(Clone, Debug)]
 pub enum ConfigVal {
     Bool(bool),
@@ -130,6 +145,7 @@ fn default_sections() -> SectionMap {
                 ("vsync".to_string(), ConfigVal::Bool(true)),
                 ("show_playtime".to_string(), ConfigVal::Bool(true)),
                 ("sort_by".to_string(), ConfigVal::Str("name".to_string())),
+                ("muted".to_string(), ConfigVal::Bool(false)),
             ],
         ),
         (
@@ -166,6 +182,7 @@ fn default_sections() -> SectionMap {
                 ("animation_speed".to_string(), ConfigVal::Float(12.0)),
                 ("pixel_shift".to_string(), ConfigVal::Bool(false)),
                 ("animations".to_string(), ConfigVal::Bool(false)),
+                ("show_bars".to_string(), ConfigVal::Bool(false)),
             ],
         ),
     ]

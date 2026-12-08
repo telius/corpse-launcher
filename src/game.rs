@@ -1,12 +1,16 @@
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::config;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
     Steam,
     Lutris,
     Battlenet,
     Gog,
     Epic,
+    Lichii,
 }
 
 impl Platform {
@@ -17,6 +21,7 @@ impl Platform {
             Platform::Battlenet => "battlenet",
             Platform::Gog => "gog",
             Platform::Epic => "epic",
+            Platform::Lichii => "lichii",
         }
     }
 
@@ -27,6 +32,7 @@ impl Platform {
             Platform::Battlenet => "Battle.net",
             Platform::Gog => "GOG",
             Platform::Epic => "Epic",
+            Platform::Lichii => "Lichii",
         }
     }
 }
@@ -69,9 +75,7 @@ impl Game {
     }
 
     pub fn playtime_str(&self) -> String {
-        if matches!(self.platform, Platform::Lutris | Platform::Battlenet)
-            || self.playtime_minutes <= 0
-        {
+        if !config::get_bool("general", "show_playtime") || self.playtime_minutes <= 0 {
             return String::new();
         }
         let h = self.playtime_minutes / 60;
@@ -80,6 +84,35 @@ impl Game {
             format!("{}h {}m", h, m)
         } else {
             format!("{}m", m)
+        }
+    }
+
+    pub fn last_played_str(&self) -> String {
+        if self.last_played <= 0 {
+            return String::new();
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs() as i64;
+        let diff = now - self.last_played;
+        if diff < 0 {
+            return String::new();
+        }
+        if diff < 3600 {
+            "Just now".to_string()
+        } else if diff < 86400 {
+            "Today".to_string()
+        } else if diff < 172_800 {
+            "Yesterday".to_string()
+        } else if diff < 86400 * 14 {
+            format!("{}d ago", diff / 86400)
+        } else if diff < 86400 * 60 {
+            format!("{}w ago", diff / (86400 * 7))
+        } else if diff < 86400 * 365 {
+            format!("{}mo ago", diff / (86400 * 30))
+        } else {
+            format!("{}y ago", diff / (86400 * 365))
         }
     }
 }

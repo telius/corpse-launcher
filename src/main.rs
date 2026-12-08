@@ -7,12 +7,14 @@ mod igdb;
 mod input;
 mod launcher;
 mod library;
+mod lichii;
 mod lutris;
 mod sgdb;
 mod steam;
 mod ui;
 mod vdf;
 
+use std::collections::HashMap;
 use std::env;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +31,15 @@ use sdl2::video::Window;
 
 use crate::art::ArtCache;
 use crate::audio::SoundSystem;
+use crate::config::ConfigVal;
 use crate::game::Game;
 use crate::input::{Action, InputHandler};
-use crate::ui::{DetailsOverlay, FontCache, Grid, IconCache, KeybindsOverlay, Sidebar};
+use crate::launcher::RunningInfo;
+use crate::library::SortMode;
+use crate::ui::{
+    build_filter_tabs, DetailsOverlay, DetailsResult, FilterTab, FontCache, FooterBar, Grid,
+    IconCache, KeybindsClick, KeybindsOverlay, Sidebar, SidebarClick, TopBar, TopBarClick,
+};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -41,8 +49,8 @@ extern "C" fn sig_handler(_signum: libc::c_int) {
 
 fn setup_env_and_signals() {
     unsafe {
-        libc::signal(libc::SIGTERM, sig_handler as libc::sighandler_t);
-        libc::signal(libc::SIGINT, sig_handler as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, sig_handler as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, sig_handler as *const () as libc::sighandler_t);
     }
 
     if env::var_os("SDL_VIDEODRIVER").is_none() {
@@ -77,7 +85,7 @@ fn setup_env_and_signals() {
 }
 
 fn sidebar_w(win_w: u32) -> u32 {
-    ((win_w as f64 * 0.22) as u32).clamp(220, 380)
+    ((win_w as f64 * 0.21) as u32).clamp(240, 400)
 }
 
 fn dry_run() {
@@ -95,13 +103,19 @@ fn dry_run() {
         } else {
             ""
         };
+        let fav = if hidden::is_favorite(&g.slug) {
+            " [fav]"
+        } else {
+            ""
+        };
         println!(
-            "  {:<40} {:<10}{}{}{}",
+            "  {:<40} {:<10}{}{}{}{}",
             g.name,
             g.platform.as_str(),
             via,
             has_art,
-            hid
+            hid,
+            fav
         );
     }
     println!("{}\n", line);
@@ -116,7 +130,7 @@ fn draw_loading<'ttf>(
 ) {
     let (w, h) = win_size;
     canvas.set_blend_mode(BlendMode::Blend);
-    canvas.set_draw_color(Color::RGBA(0, 0, 0, 160));
+    canvas.set_draw_color(Color::RGBA(0, 0, 0, 175));
     let _ = canvas.fill_rect(Rect::new(0, 0, w, h));
 
     let secs = SystemTime::now()
@@ -144,17 +158,24 @@ fn draw_status<'ttf>(
     tc: &sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     fonts: &mut FontCache<'ttf>,
     win_size: (u32, u32),
+    footer_visible: bool,
     msg: &str,
 ) {
     let (_, sh) = win_size;
-    let Ok((tw, th)) = fonts.size_of(14, false, msg) else {
+    let Ok((tw, th)) = fonts.size_of(13, true, msg) else {
         return;
     };
-    let pad = 8;
-    let w = tw + (pad as u32) * 2;
-    let h = th + (pad as u32);
-    let x = 12;
-    let y = (sh as i32) - (h as i32) - 12;
+    let pad_x = 12;
+    let pad_y = 7;
+    let w = tw + (pad_x as u32) * 2;
+    let h = th + (pad_y as u32) * 2;
+    let x = 16;
+    let bottom_pad = if footer_visible {
+        (FooterBar::HEIGHT as i32) + 10
+    } else {
+        14
+    };
+    let y = (sh as i32) - bottom_pad - (h as i32);
     let rect = Rect::new(x, y, w, h);
 
     canvas.set_blend_mode(BlendMode::Blend);
@@ -162,7 +183,7 @@ fn draw_status<'ttf>(
         config::BG_PANEL.0,
         config::BG_PANEL.1,
         config::BG_PANEL.2,
-        200,
+        235,
     ));
     let _ = canvas.fill_rect(rect);
 
@@ -176,17 +197,18 @@ fn draw_status<'ttf>(
     let _ = fonts.draw_text(
         canvas,
         tc,
-        14,
-        false,
+        13,
+        true,
         msg,
         Color::RGB(config::CYAN.0, config::CYAN.1, config::CYAN.2),
-        x + pad,
-        y + pad / 2,
+        x + pad_x,
+        y + pad_y,
         false,
     );
 }
 
 struct App<'ttf> {
+    video: sdl2::VideoSubsystem,
     fonts: FontCache<'ttf>,
     canvas: Canvas<Window>,
     tc: sdl2::render::TextureCreator<sdl2::video::WindowContext>,
@@ -197,7 +219,6 @@ struct App<'ttf> {
     icons: IconCache,
 
     target_fps: u32,
-    idle_fps: u32,
     running: bool,
 
     all_games: Vec<Game>,
@@ -206,9 +227,25 @@ struct App<'ttf> {
     status: String,
     status_clear_at: Option<Instant>,
     show_hidden: bool,
+    show_bars: bool,
+    filter_tabs: Vec<FilterTab>,
+    active_filter: FilterTab,
+    sort_mode: SortMode,
+    search_query: String,
     needs_draw: bool,
     win_size: (u32, u32),
 
+    running_games: HashMap<String, RunningInfo>,
+    pending_running: Arc<Mutex<Option<HashMap<String, RunningInfo>>>>,
+    running_poll_inflight: Arc<AtomicBool>,
+    last_running_poll: Instant,
+
+    launching_slug: Option<String>,
+    launching_until: Option<Instant>,
+    launch_cooldown_until: Option<Instant>,
+
+    top_bar: TopBar,
+    footer_bar: FooterBar,
     grid: Grid,
     sidebar: Sidebar,
     details: DetailsOverlay,
@@ -218,7 +255,6 @@ struct App<'ttf> {
     active_mouse_pos: (i32, i32),
     shift_x: i32,
     shift_y: i32,
-    dimmed_gc_done: bool,
     start_instant: Instant,
 }
 
@@ -228,7 +264,8 @@ impl<'ttf> App<'ttf> {
 
         let video = sdl.video()?;
         let audio_sub = sdl.audio().ok();
-        let joy_sub = sdl.joystick().ok();
+        let _ = sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "0");
+        let gc_sub = sdl.game_controller().ok();
         let event_pump = sdl.event_pump()?;
 
         let (w, h) = config::window_size();
@@ -248,20 +285,24 @@ impl<'ttf> App<'ttf> {
 
         let win_size = canvas.output_size().unwrap_or((w, h));
         let sw = sidebar_w(win_size.0);
+        let main_w = win_size.0.saturating_sub(sw);
+        let show_bars = config::get_bool("ui", "show_bars");
+        let top_h = if show_bars { TopBar::HEIGHT } else { 0 };
+        let foot_h = if show_bars { FooterBar::HEIGHT } else { 0 };
+        let grid_h = win_size.1.saturating_sub(top_h + foot_h);
 
-        let grid = Grid::new(
-            Vec::new(),
-            Rect::new(0, 0, win_size.0.saturating_sub(sw), win_size.1),
-        );
-        let sidebar = Sidebar::new(Rect::new(
-            win_size.0.saturating_sub(sw) as i32,
+        let top_bar = TopBar::new(Rect::new(0, 0, main_w, TopBar::HEIGHT));
+        let grid = Grid::new(Vec::new(), Rect::new(0, top_h as i32, main_w, grid_h));
+        let footer_bar = FooterBar::new(Rect::new(
             0,
-            sw,
-            win_size.1,
+            win_size.1.saturating_sub(FooterBar::HEIGHT) as i32,
+            main_w,
+            FooterBar::HEIGHT,
         ));
+        let sidebar = Sidebar::new(Rect::new(main_w as i32, 0, sw, win_size.1));
         let details = DetailsOverlay::new(win_size);
         let keybinds = KeybindsOverlay::new(win_size);
-        let input = InputHandler::new(joy_sub);
+        let input = InputHandler::new(gc_sub);
         let sounds = SoundSystem::new(audio_sub.as_ref());
 
         let pending_games: Arc<Mutex<Option<Vec<Game>>>> = Arc::new(Mutex::new(None));
@@ -276,6 +317,7 @@ impl<'ttf> App<'ttf> {
         }
 
         Ok(Self {
+            video,
             fonts: FontCache::new(ttf),
             canvas,
             tc,
@@ -285,16 +327,29 @@ impl<'ttf> App<'ttf> {
             art_cache: ArtCache::new(),
             icons: IconCache::new(),
             target_fps: config::get_int("general", "fps").max(15) as u32,
-            idle_fps: 15,
             running: true,
             all_games: Vec::new(),
             pending_games,
             loading: true,
-            status: "Loading...".to_string(),
+            status: "Loading library...".to_string(),
             status_clear_at: None,
             show_hidden: false,
+            show_bars,
+            filter_tabs: vec![FilterTab::All],
+            active_filter: FilterTab::All,
+            sort_mode: SortMode::from_config(),
+            search_query: String::new(),
             needs_draw: true,
             win_size,
+            running_games: HashMap::new(),
+            pending_running: Arc::new(Mutex::new(None)),
+            running_poll_inflight: Arc::new(AtomicBool::new(false)),
+            last_running_poll: Instant::now() - Duration::from_secs(10),
+            launching_slug: None,
+            launching_until: None,
+            launch_cooldown_until: None,
+            top_bar,
+            footer_bar,
             grid,
             sidebar,
             details,
@@ -303,49 +358,241 @@ impl<'ttf> App<'ttf> {
             active_mouse_pos: (0, 0),
             shift_x: 0,
             shift_y: 0,
-            dimmed_gc_done: false,
             start_instant: Instant::now(),
         })
     }
 
-    fn visible_games(&self) -> Vec<Game> {
-        if self.show_hidden {
-            self.all_games
-                .iter()
-                .filter(|g| hidden::is_hidden(&g.slug))
-                .cloned()
-                .collect()
+    fn top_bar_visible(&self) -> bool {
+        self.show_bars
+            || self.input.search_active
+            || !self.search_query.is_empty()
+            || self.show_hidden
+            || self.active_filter != FilterTab::All
+    }
+
+    fn footer_bar_visible(&self) -> bool {
+        self.show_bars || self.input.search_active
+    }
+
+    fn toggle_bars(&mut self) {
+        self.show_bars = !self.show_bars;
+        config::set_val("ui", "show_bars", ConfigVal::Bool(self.show_bars));
+        self.layout();
+    }
+
+    fn set_search_active(&mut self, active: bool) {
+        if self.input.search_active == active {
+            return;
+        }
+        self.input.search_active = active;
+        if active {
+            self.video.text_input().start();
         } else {
-            self.all_games
-                .iter()
-                .filter(|g| !hidden::is_hidden(&g.slug))
-                .cloned()
-                .collect()
+            self.video.text_input().stop();
+        }
+        self.layout();
+    }
+
+    fn visible_games(&self) -> Vec<Game> {
+        let q = self.search_query.trim().to_lowercase();
+        let mut list: Vec<Game> = self
+            .all_games
+            .iter()
+            .filter(|g| {
+                let is_hid = hidden::is_hidden(&g.slug);
+                if self.show_hidden != is_hid {
+                    return false;
+                }
+                match self.active_filter {
+                    FilterTab::All => {}
+                    FilterTab::Favorites => {
+                        if !hidden::is_favorite(&g.slug) {
+                            return false;
+                        }
+                    }
+                    FilterTab::Recent => {
+                        if g.last_played <= 0 {
+                            return false;
+                        }
+                    }
+                    FilterTab::Platform(p) => {
+                        if g.platform != p {
+                            return false;
+                        }
+                    }
+                }
+                if !q.is_empty() {
+                    let name_hit = g.name.to_lowercase().contains(&q);
+                    let plat_hit = g.display_platform_label().to_lowercase().contains(&q);
+                    let meta_hit = igdb::get_cached_metadata(&g.slug)
+                        .map(|m| {
+                            m.genres.iter().any(|x| x.to_lowercase().contains(&q))
+                                || m.companies.iter().any(|x| x.to_lowercase().contains(&q))
+                        })
+                        .unwrap_or(false);
+                    if !name_hit && !plat_hit && !meta_hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        if self.active_filter == FilterTab::Recent {
+            library::sort_games_by(&mut list, SortMode::LastPlayed);
+        } else {
+            library::sort_games_by(&mut list, self.sort_mode);
+        }
+        list
+    }
+
+    fn empty_grid_message(&self) -> String {
+        if self.loading {
+            return "Loading library...".to_string();
+        }
+        if !self.search_query.trim().is_empty() {
+            return format!("No games matching \"{}\"", self.search_query.trim());
+        }
+        if self.show_hidden {
+            return "No hidden games".to_string();
+        }
+        match self.active_filter {
+            FilterTab::Favorites => "No favorites yet — press B or R3 to favorite".to_string(),
+            FilterTab::Recent => "No recently played games yet".to_string(),
+            FilterTab::Platform(p) => format!("No {} games found", p.display_label()),
+            FilterTab::All => "No games found".to_string(),
         }
     }
 
     fn refresh_grid(&mut self) {
+        self.filter_tabs = build_filter_tabs(&self.all_games);
+        if !self.filter_tabs.contains(&self.active_filter) {
+            self.active_filter = FilterTab::All;
+        }
+        self.layout();
         let vis = self.visible_games();
         self.grid.set_games(vis);
         self.sidebar.set_game(self.grid.selected_game().cloned());
         self.needs_draw = true;
     }
 
+    fn trigger_quiet_library_refresh(&mut self) {
+        library::invalidate();
+        let pg = Arc::clone(&self.pending_games);
+        thread::spawn(move || {
+            let loaded = library::load(true);
+            if let Ok(mut guard) = pg.lock() {
+                *guard = Some(loaded);
+            }
+        });
+    }
+
+    fn spawn_running_poll(&mut self) {
+        if self.all_games.is_empty() || self.running_poll_inflight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.last_running_poll = Instant::now();
+        let games_snapshot = self.all_games.clone();
+        let out_slot = Arc::clone(&self.pending_running);
+        let inflight = Arc::clone(&self.running_poll_inflight);
+        thread::spawn(move || {
+            let detected = launcher::detect_running_games(&games_snapshot);
+            if let Ok(mut guard) = out_slot.lock() {
+                *guard = Some(detected);
+            }
+            inflight.store(false, Ordering::SeqCst);
+        });
+    }
+
     fn layout(&mut self) {
         let (w, h) = self.win_size;
         let sw = sidebar_w(w);
+        let main_w = w.saturating_sub(sw);
+        let top_h = if self.top_bar_visible() {
+            TopBar::HEIGHT
+        } else {
+            0
+        };
+        let foot_h = if self.footer_bar_visible() {
+            FooterBar::HEIGHT
+        } else {
+            0
+        };
+        let grid_h = h.saturating_sub(top_h + foot_h);
+
+        self.top_bar.resize(Rect::new(0, 0, main_w, TopBar::HEIGHT));
         self.grid
-            .resize(Rect::new(0, 0, w.saturating_sub(sw), h));
+            .resize(Rect::new(0, top_h as i32, main_w, grid_h));
+        self.footer_bar.resize(Rect::new(
+            0,
+            h.saturating_sub(FooterBar::HEIGHT) as i32,
+            main_w,
+            FooterBar::HEIGHT,
+        ));
         self.sidebar
-            .resize(Rect::new(w.saturating_sub(sw) as i32, 0, sw, h));
+            .resize(Rect::new(main_w as i32, 0, sw, h));
         self.details.resize(w, h);
         self.keybinds.resize(w, h);
         self.needs_draw = true;
     }
 
-    fn do_launch(&self, game: &Game) {
-        self.sounds.play_launch();
-        launcher::launch(game);
+    fn do_launch_or_focus(&mut self, game: &Game) {
+        if let Some(info) = self.running_games.get(&game.slug).cloned() {
+            self.sounds.play_details_confirm();
+            self.input.suppress_focus_briefly(400);
+            launcher::focus_running(&info);
+            self.set_timed_status(format!("Focusing {}...", game.name));
+            return;
+        }
+
+        if let Some(until) = self.launch_cooldown_until {
+            if Instant::now() < until {
+                return;
+            }
+        }
+
+        match launcher::launch(game) {
+            Ok(()) => {
+                self.launch_cooldown_until = Some(Instant::now() + Duration::from_millis(1500));
+                self.launching_slug = Some(game.slug.clone());
+                self.launching_until = Some(Instant::now() + Duration::from_secs(3));
+                self.input.suppress_focus_briefly(450);
+                self.sounds.play_launch();
+                self.set_timed_status(format!("Launching {}...", game.name));
+            }
+            Err(err) => {
+                self.sounds.play_back();
+                self.set_timed_status(err);
+            }
+        }
+    }
+
+    fn cycle_filter(&mut self, delta: i32) {
+        if self.filter_tabs.len() <= 1 {
+            return;
+        }
+        let cur = self
+            .filter_tabs
+            .iter()
+            .position(|&t| t == self.active_filter)
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(self.filter_tabs.len() as i32) as usize;
+        self.active_filter = self.filter_tabs[next];
+        self.sounds.play_toggle();
+        self.refresh_grid();
+    }
+
+    fn cycle_sort(&mut self) {
+        self.sort_mode = self.sort_mode.next();
+        config::set_val(
+            "general",
+            "sort_by",
+            ConfigVal::Str(self.sort_mode.as_str().to_string()),
+        );
+        self.sounds.play_toggle();
+        self.refresh_grid();
+        self.set_timed_status(format!("Sort: {}", self.sort_mode.display_label()));
     }
 
     fn set_timed_status(&mut self, msg: String) {
@@ -354,10 +601,50 @@ impl<'ttf> App<'ttf> {
         self.needs_draw = true;
     }
 
+    fn apply_details_result(&mut self, res: DetailsResult) {
+        match res {
+            DetailsResult::None => {}
+            DetailsResult::Close => {
+                self.details.close();
+                self.sounds.play_back();
+            }
+            DetailsResult::Launch(g) => {
+                self.details.close();
+                self.do_launch_or_focus(&g);
+            }
+            DetailsResult::FocusRunning(info) => {
+                self.details.close();
+                self.sounds.play_details_confirm();
+                self.input.suppress_focus_briefly(400);
+                launcher::focus_running(&info);
+            }
+            DetailsResult::StopRunning(info, name) => {
+                self.details.close();
+                self.sounds.play_back();
+                launcher::stop_running(&info);
+                self.set_timed_status(format!("Stopping {}...", name));
+                self.last_running_poll = Instant::now() - Duration::from_secs(2);
+            }
+            DetailsResult::Toast(msg, should_close) => {
+                self.sounds.play_toggle();
+                if should_close {
+                    self.details.close();
+                }
+                self.refresh_grid();
+                self.set_timed_status(msg);
+            }
+        }
+    }
+
     fn handle_action(&mut self, action: Action) {
         if action == Action::FocusGained {
             self.idle_time = 0.0;
             self.needs_draw = true;
+            self.spawn_running_poll();
+            return;
+        }
+        if action == Action::FocusLost {
+            self.set_search_active(false);
             return;
         }
 
@@ -365,55 +652,112 @@ impl<'ttf> App<'ttf> {
             self.needs_draw = true;
         }
 
-        // Keybinds overlay absorbs everything when open
+        // Keybinds overlay absorbs input when open
         if self.keybinds.is_open() {
             match action {
                 Action::Help | Action::Back | Action::Quit | Action::MouseRightClick => {
                     self.keybinds.close();
+                    self.sounds.play_back();
                 }
                 Action::TogglePixelshift => {
                     self.keybinds.toggle_pixel_shift();
+                    self.sounds.play_toggle();
                 }
                 Action::ToggleFps => {
                     self.keybinds
                         .toggle_fps(&mut self.canvas, &mut self.target_fps);
+                    self.sounds.play_toggle();
                 }
                 Action::ToggleAnimations => {
                     self.keybinds.toggle_animations(&mut self.grid);
+                    self.sounds.play_toggle();
+                }
+                Action::ToggleMute => {
+                    self.sounds.toggle_mute();
+                }
+                Action::ToggleBars => {
+                    self.toggle_bars();
+                    self.sounds.play_toggle();
+                }
+                Action::MouseHover => {
+                    let (mx, my) = self.input.mouse_pos;
+                    if self.keybinds.hover_at(mx, my) {
+                        self.needs_draw = true;
+                    }
+                }
+                Action::MouseClick | Action::MouseDoubleClick => {
+                    let (mx, my) = self.input.mouse_pos;
+                    match self.keybinds.handle_click(mx, my) {
+                        KeybindsClick::Close => {
+                            self.keybinds.close();
+                            self.sounds.play_back();
+                        }
+                        KeybindsClick::TogglePixelShift => {
+                            self.keybinds.toggle_pixel_shift();
+                            self.sounds.play_toggle();
+                        }
+                        KeybindsClick::ToggleFps => {
+                            self.keybinds
+                                .toggle_fps(&mut self.canvas, &mut self.target_fps);
+                            self.sounds.play_toggle();
+                        }
+                        KeybindsClick::ToggleAnimations => {
+                            self.keybinds.toggle_animations(&mut self.grid);
+                            self.sounds.play_toggle();
+                        }
+                        KeybindsClick::ToggleMute => {
+                            self.sounds.toggle_mute();
+                        }
+                        KeybindsClick::ToggleBars => {
+                            self.toggle_bars();
+                            self.sounds.play_toggle();
+                        }
+                        KeybindsClick::None => {}
+                    }
                 }
                 _ => {}
             }
             return;
         }
 
-        // HELP toggles keybinds overlay from anywhere
-        if action == Action::Help {
+        // HELP toggles keybinds overlay from anywhere (unless typing search)
+        if action == Action::Help && !self.input.search_active {
             self.keybinds.toggle();
+            self.sounds.play_toggle();
             return;
         }
 
-        // Details overlay absorbs navigation when open
+        // Details overlay absorbs input when open
         if self.details.is_open() {
+            let is_running = self
+                .details
+                .game
+                .as_ref()
+                .map(|g| self.running_games.contains_key(&g.slug))
+                .unwrap_or(false);
             match action {
                 Action::NavUp => {
-                    self.details.handle_up();
+                    self.details.handle_up(is_running);
                     self.sounds.play_nav();
                 }
                 Action::NavDown => {
-                    self.details.handle_down();
+                    self.details.handle_down(is_running);
                     self.sounds.play_nav();
                 }
                 Action::Confirm => {
-                    let (should_close, to_launch) = self.details.handle_confirm();
-                    if let Some(ref g) = to_launch {
-                        self.do_launch(g);
-                    } else {
-                        self.sounds.play_details_confirm();
+                    let res = self.details.handle_confirm(&self.running_games);
+                    self.apply_details_result(res);
+                }
+                Action::MouseHover => {
+                    let (mx, my) = self.input.mouse_pos;
+                    if self.details.hover_at(mx, my) {
+                        self.needs_draw = true;
                     }
-                    if should_close {
-                        self.details.close();
-                    }
-                    self.refresh_grid();
+                }
+                Action::MouseClick | Action::MouseDoubleClick => {
+                    let (mx, my) = self.input.mouse_pos;
+                    let res = self.details.handle_click(mx, my, &self.running_games);
+                    self.apply_details_result(res);
                 }
                 Action::Back | Action::Details | Action::Quit | Action::MouseRightClick => {
                     self.details.close();
@@ -424,47 +768,154 @@ impl<'ttf> App<'ttf> {
             return;
         }
 
-        // Normal grid navigation
+        // Search input handling
+        if self.input.search_active {
+            match action {
+                Action::TextInput(txt) => {
+                    self.search_query.push_str(&txt);
+                    self.refresh_grid();
+                    return;
+                }
+                Action::TextBackspace => {
+                    self.search_query.pop();
+                    self.refresh_grid();
+                    return;
+                }
+                Action::Back => {
+                    if !self.search_query.is_empty() {
+                        self.search_query.clear();
+                        self.refresh_grid();
+                    }
+                    self.set_search_active(false);
+                    self.sounds.play_back();
+                    return;
+                }
+                Action::Confirm => {
+                    self.set_search_active(false);
+                    self.sounds.play_toggle();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Normal grid navigation & actions
         let prev = self.grid.selected;
 
         match action {
             Action::Quit => {
                 self.running = false;
             }
+            Action::StartSearch => {
+                self.set_search_active(true);
+                self.sounds.play_toggle();
+            }
             Action::Back => {
-                self.sounds.play_back();
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.refresh_grid();
+                    self.sounds.play_back();
+                } else if self.show_hidden {
+                    self.show_hidden = false;
+                    self.refresh_grid();
+                    self.sounds.play_back();
+                } else if self.active_filter != FilterTab::All {
+                    self.active_filter = FilterTab::All;
+                    self.refresh_grid();
+                    self.sounds.play_back();
+                } else {
+                    self.sounds.play_back();
+                }
             }
             Action::Confirm => {
                 if let Some(g) = self.grid.selected_game().cloned() {
-                    self.do_launch(&g);
+                    self.do_launch_or_focus(&g);
                 }
             }
             Action::Details => {
                 if let Some(g) = self.grid.selected_game().cloned() {
                     self.details.open(g);
+                    self.sounds.play_toggle();
+                }
+            }
+            Action::ToggleFavorite => {
+                if let Some(g) = self.grid.selected_game().cloned() {
+                    let now_fav = hidden::toggle_favorite(&g.slug);
+                    self.sounds.play_toggle();
+                    self.refresh_grid();
+                    self.set_timed_status(format!(
+                        "{}: {}",
+                        if now_fav { "Favorited" } else { "Unfavorited" },
+                        g.name
+                    ));
                 }
             }
             Action::Hide => {
                 if let Some(g) = self.grid.selected_game().cloned() {
                     let now_hidden = hidden::toggle(&g.slug);
+                    self.sounds.play_toggle();
                     self.refresh_grid();
-                    let label = format!(
+                    self.set_timed_status(format!(
                         "{}: {}",
                         if now_hidden { "Hidden" } else { "Unhidden" },
                         g.name
-                    );
-                    self.set_timed_status(label);
+                    ));
                 }
             }
             Action::ShowHidden => {
                 self.show_hidden = !self.show_hidden;
+                self.sounds.play_toggle();
                 self.refresh_grid();
-                let label = if self.show_hidden {
-                    "Showing hidden games".to_string()
+            }
+            Action::FilterPrev => self.cycle_filter(-1),
+            Action::FilterNext => self.cycle_filter(1),
+            Action::CycleSort => self.cycle_sort(),
+            Action::ToggleFps => {
+                self.keybinds
+                    .toggle_fps(&mut self.canvas, &mut self.target_fps);
+                self.sounds.play_toggle();
+                let lbl = if config::get_bool("general", "vsync") {
+                    "FPS Limit: VSYNC".to_string()
                 } else {
-                    "Hiding hidden games".to_string()
+                    format!("FPS Limit: {} FPS", self.target_fps)
                 };
-                self.set_timed_status(label);
+                self.set_timed_status(lbl);
+            }
+            Action::ToggleAnimations => {
+                self.keybinds.toggle_animations(&mut self.grid);
+                self.sounds.play_toggle();
+                self.set_timed_status(format!(
+                    "Animations: {}",
+                    if config::get_bool("ui", "animations") {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                ));
+            }
+            Action::TogglePixelshift => {
+                self.keybinds.toggle_pixel_shift();
+                self.sounds.play_toggle();
+                self.set_timed_status(format!(
+                    "Pixel Shift: {}",
+                    if self.keybinds.pixel_shift_enabled {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                ));
+            }
+            Action::ToggleMute => {
+                let muted = self.sounds.toggle_mute();
+                self.set_timed_status(format!("Sound: {}", if muted { "OFF" } else { "ON" }));
+            }
+            Action::ToggleBars => {
+                self.toggle_bars();
+                self.sounds.play_toggle();
+                self.set_timed_status(format!(
+                    "Top & Bottom Bars: {}",
+                    if self.show_bars { "ON" } else { "OFF" }
+                ));
             }
             Action::NavUp => {
                 self.grid.move_sel(0, -1);
@@ -482,6 +933,14 @@ impl<'ttf> App<'ttf> {
                 self.grid.move_sel(1, 0);
                 self.sounds.play_nav();
             }
+            Action::NavHome => {
+                self.grid.jump_home();
+                self.sounds.play_nav();
+            }
+            Action::NavEnd => {
+                self.grid.jump_end();
+                self.sounds.play_nav();
+            }
             Action::PageLeft => {
                 self.grid.page(-1);
                 self.sounds.play_nav();
@@ -491,37 +950,106 @@ impl<'ttf> App<'ttf> {
                 self.sounds.play_nav();
             }
             Action::ScrollUp => {
-                self.grid.scroll_by(-60.0);
-                self.sounds.play_nav();
+                self.grid.scroll_wheel(-1);
             }
             Action::ScrollDown => {
-                self.grid.scroll_by(60.0);
-                self.sounds.play_nav();
+                self.grid.scroll_wheel(1);
             }
             Action::MouseClick => {
                 let (mx, my) = self.input.mouse_pos;
-                if self.sidebar.handle_click(mx, my) {
-                    return;
+                if self.top_bar_visible() {
+                    match self.top_bar.handle_click(mx, my) {
+                        TopBarClick::Filter(tab) => {
+                            self.set_search_active(false);
+                            self.active_filter = tab;
+                            self.sounds.play_toggle();
+                            self.refresh_grid();
+                            return;
+                        }
+                        TopBarClick::CycleSort => {
+                            self.set_search_active(false);
+                            self.cycle_sort();
+                            return;
+                        }
+                        TopBarClick::ToggleHidden => {
+                            self.set_search_active(false);
+                            self.show_hidden = !self.show_hidden;
+                            self.sounds.play_toggle();
+                            self.refresh_grid();
+                            return;
+                        }
+                        TopBarClick::FocusSearch => {
+                            self.set_search_active(true);
+                            self.sounds.play_toggle();
+                            return;
+                        }
+                        TopBarClick::ClearSearch => {
+                            self.search_query.clear();
+                            self.set_search_active(false);
+                            self.refresh_grid();
+                            self.sounds.play_back();
+                            return;
+                        }
+                        TopBarClick::None => {
+                            self.set_search_active(false);
+                        }
+                    }
+                } else {
+                    self.set_search_active(false);
                 }
+
+                match self.sidebar.handle_click(mx, my) {
+                    SidebarClick::Link => return,
+                    SidebarClick::LaunchOrFocus => {
+                        if let Some(g) = self.grid.selected_game().cloned() {
+                            self.do_launch_or_focus(&g);
+                        }
+                        return;
+                    }
+                    SidebarClick::Details => {
+                        if let Some(g) = self.grid.selected_game().cloned() {
+                            self.details.open(g);
+                            self.sounds.play_toggle();
+                        }
+                        return;
+                    }
+                    SidebarClick::Help => {
+                        self.keybinds.toggle();
+                        self.sounds.play_toggle();
+                        return;
+                    }
+                    SidebarClick::None => {}
+                }
+
+                // Single click selects the game (matches Keybinds & prevents misclicks!)
                 if let Some(idx) = self.grid.hover_at(mx, my) {
-                    self.grid.selected = idx;
-                    self.grid.dirty = true;
-                    let g = self.grid.selected_game().cloned();
-                    self.sidebar.set_game(g.clone());
-                    if let Some(game) = g {
-                        self.do_launch(&game);
+                    if idx != self.grid.selected {
+                        self.grid.select_index(idx);
+                        self.sounds.play_nav();
+                    }
+                }
+            }
+            Action::MouseDoubleClick => {
+                let (mx, my) = self.input.mouse_pos;
+                if let Some(idx) = self.grid.hover_at(mx, my) {
+                    self.grid.select_index(idx);
+                    if let Some(g) = self.grid.selected_game().cloned() {
+                        self.sidebar.set_game(Some(g.clone()));
+                        self.do_launch_or_focus(&g);
                     }
                 }
             }
             Action::MouseHover => {
                 let (mx, my) = self.input.mouse_pos;
+                if self.top_bar_visible() && self.top_bar.hover_at(mx, my) {
+                    self.needs_draw = true;
+                }
                 if self.sidebar.hover_at(mx, my) {
                     self.needs_draw = true;
                 }
                 if let Some(idx) = self.grid.hover_at(mx, my) {
                     if idx != self.grid.selected {
-                        self.grid.selected = idx;
-                        self.grid.dirty = true;
+                        self.grid.select_index(idx);
                         self.sidebar.set_game(self.grid.selected_game().cloned());
                         self.needs_draw = true;
                     }
@@ -530,27 +1058,20 @@ impl<'ttf> App<'ttf> {
             Action::MouseRightClick => {
                 let (mx, my) = self.input.mouse_pos;
                 if let Some(idx) = self.grid.hover_at(mx, my) {
-                    self.grid.selected = idx;
-                    self.grid.dirty = true;
+                    self.grid.select_index(idx);
                     let g = self.grid.selected_game().cloned();
                     self.sidebar.set_game(g.clone());
                     if let Some(game) = g {
                         self.details.open(game);
+                        self.sounds.play_toggle();
                     }
                 }
             }
             Action::Refresh => {
                 self.loading = true;
-                self.status = "Refreshing...".to_string();
+                self.status = "Refreshing library...".to_string();
                 self.status_clear_at = None;
-                library::invalidate();
-                let pg = Arc::clone(&self.pending_games);
-                thread::spawn(move || {
-                    let loaded = library::load(true);
-                    if let Ok(mut guard) = pg.lock() {
-                        *guard = Some(loaded);
-                    }
-                });
+                self.trigger_quiet_library_refresh();
             }
             _ => {}
         }
@@ -569,6 +1090,11 @@ impl<'ttf> App<'ttf> {
             last_frame = now;
             let dt = raw_dt.min(0.05);
 
+            // Poll events without SDL_WaitEventTimeout's 1000 Hz internal busy-sleep
+            let window_focused = self.canvas.window().has_input_focus();
+            let actions = self.input.poll(&mut self.event_pump, window_focused, dt, 0);
+            self.sounds.update();
+
             // Resize detection
             if let Ok(cur_size) = self.canvas.output_size() {
                 if cur_size != self.win_size && cur_size.0 > 0 && cur_size.1 > 0 {
@@ -585,9 +1111,58 @@ impl<'ttf> App<'ttf> {
                 .and_then(|mut g| g.take());
             if let Some(games) = maybe_loaded {
                 self.all_games = games;
-                self.loading = false;
-                self.status.clear();
+                if self.loading {
+                    self.loading = false;
+                    self.status.clear();
+                }
                 self.refresh_grid();
+                self.spawn_running_poll();
+            }
+
+            // Periodic running-games poll (every 2.5s while focused, or every 5s when unfocused if a game was running)
+            let poll_interval = if self.input.has_focus {
+                Duration::from_millis(2500)
+            } else if !self.running_games.is_empty() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(15)
+            };
+            if self.last_running_poll.elapsed() >= poll_interval {
+                self.spawn_running_poll();
+            }
+
+            let maybe_running = self
+                .pending_running
+                .lock()
+                .ok()
+                .and_then(|mut r| r.take());
+            if let Some(new_running) = maybe_running {
+                let had_running = !self.running_games.is_empty();
+                let exited_any = self
+                    .running_games
+                    .keys()
+                    .any(|slug| !new_running.contains_key(slug));
+                if new_running != self.running_games {
+                    self.running_games = new_running;
+                    self.needs_draw = true;
+                }
+                // Auto-refresh library metadata/playtime when a running game exits
+                if had_running && exited_any {
+                    self.trigger_quiet_library_refresh();
+                }
+            }
+
+            // Clear launching indicator once timer expires or game is detected running
+            if let Some(ref lslug) = self.launching_slug {
+                let expired = self
+                    .launching_until
+                    .map(|t| Instant::now() >= t)
+                    .unwrap_or(true);
+                if expired || self.running_games.contains_key(lslug) {
+                    self.launching_slug = None;
+                    self.launching_until = None;
+                    self.needs_draw = true;
+                }
             }
 
             // Check timed status expiry
@@ -599,16 +1174,18 @@ impl<'ttf> App<'ttf> {
                 }
             }
 
-            // Check background art updates
-            if art::has_pending_updates() {
-                self.art_cache.process_invalidations();
+            // Check async art decodes, SGDB updates, art toasts, and IGDB updates
+            if self.art_cache.process_pending(&self.tc) {
                 self.needs_draw = true;
             }
+            if igdb::take_updates() {
+                self.needs_draw = true;
+            }
+            if let Some(toast) = art::take_toast() {
+                self.set_timed_status(toast);
+            }
 
-            // Input polling
-            let actions = self.input.poll(&mut self.event_pump, dt);
-
-            // Inactivity Autodimmer timer update
+            // Inactivity OLED Autodimmer (gently dims after 30s WITHOUT nuking texture cache!)
             let mouse_pos = self.input.mouse_pos;
             let dx = mouse_pos.0 - self.active_mouse_pos.0;
             let dy = mouse_pos.1 - self.active_mouse_pos.1;
@@ -621,28 +1198,14 @@ impl<'ttf> App<'ttf> {
                 if was_dimmed {
                     self.needs_draw = true;
                 }
-            } else {
-                self.idle_time += dt;
+            } else if self.input.has_focus {
+                self.idle_time += raw_dt.min(0.6);
             }
 
             let dim_fade_active = self.idle_time > 30.0 && self.idle_time < 32.0;
             let is_dimmed = self.idle_time > 30.0;
 
-            if is_dimmed && !self.dimmed_gc_done {
-                if self.keybinds.is_open() {
-                    self.keybinds.close();
-                }
-                if self.details.is_open() {
-                    self.details.close();
-                }
-                self.art_cache.clear();
-                self.fonts.clear_textures();
-                self.dimmed_gc_done = true;
-            } else if !is_dimmed {
-                self.dimmed_gc_done = false;
-            }
-
-            // OLED Orbit / Pixel Shift calculation
+            // OLED Orbit / Pixel Shift
             if self.keybinds.pixel_shift_enabled {
                 let t = self.start_instant.elapsed().as_secs_f64();
                 let theta = (t / 180.0) * 2.0 * PI;
@@ -658,40 +1221,28 @@ impl<'ttf> App<'ttf> {
                 self.shift_y = 0;
             }
 
-            for act in &actions {
-                self.handle_action(*act);
+            for act in actions {
+                self.handle_action(act);
             }
 
             let grid_dirty = self.grid.update(dt);
             let sidebar_dirty = self.sidebar.update(dt);
-            self.details.update(dt);
+            self.details.update(dt, &self.running_games);
 
             let anim_sidebar = !self.sidebar.alpha_tw.done || sidebar_dirty;
             let anim_details = self.details.is_open() && !self.details.alpha_tw.done;
             let anim_scroll = (self.grid.scroll_y - self.grid.target_y).abs() > 0.5;
+            let anim_scale = !self.grid.sel_scale_tw.done;
 
-            let needs_render = self.needs_draw
-                || grid_dirty
-                || anim_sidebar
+            let is_animating = anim_sidebar
                 || anim_details
                 || anim_scroll
+                || anim_scale
                 || self.loading
-                || self.details.is_open()
-                || self.keybinds.is_open()
-                || dim_fade_active;
+                || dim_fade_active
+                || self.input.has_active_repeat();
 
-            let is_active = needs_render
-                || self.input.has_focus
-                || self.input.mouse_in_window
-                || !actions.is_empty()
-                || mouse_moved
-                || (self.idle_time < 3.0);
-
-            let current_tick_fps = if is_active {
-                self.target_fps
-            } else {
-                self.idle_fps
-            };
+            let needs_render = self.needs_draw || grid_dirty || is_animating;
 
             if needs_render {
                 self.canvas
@@ -704,37 +1255,89 @@ impl<'ttf> App<'ttf> {
                     (0, 0)
                 };
 
+                let show_top = self.top_bar_visible();
+                let show_foot = self.footer_bar_visible();
+
+                if show_top {
+                    self.top_bar.draw(
+                        &mut self.canvas,
+                        &self.tc,
+                        &mut self.fonts,
+                        &self.filter_tabs,
+                        self.active_filter,
+                        self.sort_mode,
+                        self.show_hidden,
+                        self.input.search_active,
+                        &self.search_query,
+                        self.grid.games.len(),
+                        self.input.mouse_pos,
+                        sx,
+                        sy,
+                    );
+                }
+
+                let empty_msg = self.empty_grid_message();
                 self.grid.draw(
                     &mut self.canvas,
                     &self.tc,
                     &mut self.fonts,
                     &mut self.art_cache,
+                    &self.running_games,
+                    self.launching_slug.as_deref(),
+                    &empty_msg,
                     sx,
                     sy,
                 );
+
+                if show_foot {
+                    let sel_running = self
+                        .grid
+                        .selected_game()
+                        .map(|g| self.running_games.contains_key(&g.slug))
+                        .unwrap_or(false);
+                    self.footer_bar.draw(
+                        &mut self.canvas,
+                        &self.tc,
+                        &mut self.fonts,
+                        &mut self.icons,
+                        self.input.last_input_gamepad,
+                        self.input.search_active,
+                        sel_running,
+                        sx,
+                        sy,
+                    );
+                }
+
                 self.sidebar.draw(
                     &mut self.canvas,
                     &self.tc,
                     &mut self.fonts,
                     &mut self.art_cache,
+                    &self.running_games,
                     self.input.mouse_pos,
                     sx,
                     sy,
                 );
+
                 self.details.draw(
                     &mut self.canvas,
                     &self.tc,
                     &mut self.fonts,
                     &mut self.art_cache,
                     &mut self.icons,
+                    &self.running_games,
+                    self.input.last_input_gamepad,
                     sx,
                     sy,
                 );
+
                 self.keybinds.draw(
                     &mut self.canvas,
                     &self.tc,
                     &mut self.fonts,
                     &mut self.icons,
+                    self.sounds.muted,
+                    self.input.mouse_pos,
                     sx,
                     sy,
                 );
@@ -753,12 +1356,14 @@ impl<'ttf> App<'ttf> {
                         &self.tc,
                         &mut self.fonts,
                         self.win_size,
+                        show_foot,
                         &self.status,
                     );
                 }
 
                 if is_dimmed {
-                    let dim_alpha = (((self.idle_time - 30.0) * 90.0) as i32).clamp(0, 180) as u8;
+                    let dim_alpha =
+                        (((self.idle_time - 30.0) * 90.0) as i32).clamp(0, 180) as u8;
                     self.canvas.set_blend_mode(BlendMode::Blend);
                     self.canvas.set_draw_color(Color::RGBA(0, 0, 0, dim_alpha));
                     let _ = self
@@ -770,10 +1375,16 @@ impl<'ttf> App<'ttf> {
                 self.needs_draw = false;
             }
 
-            let target_frame_dur = Duration::from_secs_f64(1.0 / (current_tick_fps.max(1) as f64));
+            let target_sleep = if is_animating {
+                Duration::from_secs_f64(1.0 / (self.target_fps.max(15) as f64))
+            } else if self.input.has_focus || self.input.mouse_in_window {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(120)
+            };
             let elapsed = now.elapsed();
-            if elapsed < target_frame_dur {
-                thread::sleep(target_frame_dur - elapsed);
+            if elapsed < target_sleep {
+                thread::sleep(target_sleep - elapsed);
             }
         }
     }

@@ -1,7 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{LazyLock, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +47,31 @@ static META_CACHE: LazyLock<Mutex<HashMap<String, IGDBMetadata>>> = LazyLock::ne
 
 static TOKEN_STATE: LazyLock<Mutex<(Option<String>, f64)>> =
     LazyLock::new(|| Mutex::new((None, 0.0)));
+static TOKEN_FETCH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+static INFLIGHT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static FAILED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static HAS_UPDATES: AtomicBool = AtomicBool::new(false);
+
+static WORKER_TX: LazyLock<Mutex<Sender<(String, String)>>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    thread::spawn(move || {
+        while let Ok((name, slug)) = rx.recv() {
+            let res = fetch_metadata(&name, &slug);
+            if let Ok(mut inf) = INFLIGHT.lock() {
+                inf.remove(&slug);
+            }
+            if res.is_some() {
+                HAS_UPDATES.store(true, Ordering::SeqCst);
+            } else if let Ok(mut fail) = FAILED.lock() {
+                fail.insert(slug);
+            }
+            // Gentle pacing for IGDB rate limit (4 req/s)
+            thread::sleep(Duration::from_millis(280));
+        }
+    });
+    Mutex::new(tx)
+});
 
 fn now_secs() -> f64 {
     SystemTime::now()
@@ -66,7 +94,48 @@ pub fn get_cached_metadata(slug: &str) -> Option<IGDBMetadata> {
     META_CACHE.lock().ok()?.get(slug).cloned()
 }
 
+pub fn take_updates() -> bool {
+    HAS_UPDATES.swap(false, Ordering::SeqCst)
+}
+
+/// Non-blocking request to populate IGDB metadata even when cover art already exists on disk.
+pub fn request_metadata_async(game_name: &str, slug: &str) {
+    if get_cached_metadata(slug).is_some() {
+        return;
+    }
+    let (cid, csec) = config::igdb_credentials();
+    if cid.is_empty() || csec.is_empty() {
+        return;
+    }
+    {
+        let Ok(fail) = FAILED.lock() else { return };
+        if fail.contains(slug) {
+            return;
+        }
+    }
+    {
+        let Ok(mut inf) = INFLIGHT.lock() else { return };
+        if inf.contains(slug) {
+            return;
+        }
+        inf.insert(slug.to_string());
+    }
+    if let Ok(tx) = WORKER_TX.lock() {
+        let _ = tx.send((game_name.to_string(), slug.to_string()));
+    }
+}
+
 fn get_access_token() -> Option<String> {
+    let now = now_secs();
+    if let Ok(guard) = TOKEN_STATE.lock() {
+        if let Some(ref tok) = guard.0 {
+            if now < guard.1 {
+                return Some(tok.clone());
+            }
+        }
+    }
+
+    let _fetch_guard = TOKEN_FETCH_LOCK.lock().ok()?;
     let now = now_secs();
     if let Ok(guard) = TOKEN_STATE.lock() {
         if let Some(ref tok) = guard.0 {
@@ -124,7 +193,7 @@ pub fn fetch_metadata(game_name: &str, slug: &str) -> Option<IGDBMetadata> {
     }
 
     let clean_name = game_name
-        .replace(['®', '™', '©'], "")
+        .replace(['®', '™', '©', '"'], "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
