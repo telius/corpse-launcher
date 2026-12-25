@@ -171,6 +171,30 @@ pub fn launch(game: &Game) -> Result<(), String> {
     Ok(())
 }
 
+pub fn launch_gta6_vodka() -> Result<(), String> {
+    let exe = config::home_dir().join(".local/bin/launch-gta6");
+    if !exe.is_file() {
+        let msg = format!("VODKA launcher not found: {}", exe.display());
+        println!("[launch] {}", msg);
+        return Err(msg);
+    }
+
+    println!("[launch] Launching 'Grand Theft Auto VI (VODKA)' via {}", exe.display());
+    thread::spawn(move || {
+        switch_to_game_workspace();
+        unsafe {
+            let _ = Command::new(&exe)
+                .pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                })
+                .spawn();
+        }
+    });
+
+    Ok(())
+}
+
 fn collect_sway_windows() -> Vec<SwayWindow> {
     let Ok(out) = Command::new("swaymsg").args(["-t", "get_tree"]).output() else {
         return Vec::new();
@@ -326,6 +350,19 @@ pub fn detect_running_games(games: &[Game]) -> HashMap<String, RunningInfo> {
                     {
                         matched = true;
                     }
+                }
+            }
+
+            // 3b. PengVIn / VODKA / Grand Theft Auto VI window match
+            if !matched && g.slug == "grand-theft-auto-vi" {
+                if w.app_id_low == "pengvin-title"
+                    || w.class_low == "pengvin-title"
+                    || w.app_id_low == "pengvin"
+                    || w.class_low == "vodka.exe"
+                    || w.app_id_low == "vodka.exe"
+                    || (w.name_low.contains("americas") && w.name_low.contains("vodka"))
+                {
+                    matched = true;
                 }
             }
 

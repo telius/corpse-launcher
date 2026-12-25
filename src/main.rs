@@ -612,6 +612,36 @@ impl<'ttf> App<'ttf> {
                 self.details.close();
                 self.do_launch_or_focus(&g);
             }
+            DetailsResult::LaunchVodka(g) => {
+                self.details.close();
+                if let Some(info) = self.running_games.get(&g.slug).cloned() {
+                    self.sounds.play_details_confirm();
+                    self.input.suppress_focus_briefly(400);
+                    launcher::focus_running(&info);
+                    self.set_timed_status(format!("Focusing {}...", g.name));
+                    return;
+                }
+                if let Some(until) = self.launch_cooldown_until {
+                    if Instant::now() < until {
+                        return;
+                    }
+                }
+                match launcher::launch_gta6_vodka() {
+                    Ok(()) => {
+                        self.launch_cooldown_until =
+                            Some(Instant::now() + Duration::from_millis(1500));
+                        self.launching_slug = Some(g.slug.clone());
+                        self.launching_until = Some(Instant::now() + Duration::from_secs(3));
+                        self.input.suppress_focus_briefly(450);
+                        self.sounds.play_launch();
+                        self.set_timed_status("Launching Grand Theft Auto VI (VODKA)...".to_string());
+                    }
+                    Err(err) => {
+                        self.sounds.play_back();
+                        self.set_timed_status(err);
+                    }
+                }
+            }
             DetailsResult::FocusRunning(info) => {
                 self.details.close();
                 self.sounds.play_details_confirm();

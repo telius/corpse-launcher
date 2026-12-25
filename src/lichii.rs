@@ -218,6 +218,7 @@ pub fn import_games() -> Vec<Game> {
             playtime_minutes: 0,
             last_played: mtime as i64,
             year,
+            multiplayer_note: None,
             launch_via_lutris: false,
             lutris_launch_id: None,
             mtime,

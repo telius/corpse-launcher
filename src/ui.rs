@@ -296,6 +296,7 @@ fn colour_for_platform(p: Platform) -> (u8, u8, u8) {
         Platform::Lutris => config::BADGE_LUTRIS,
         Platform::Battlenet => config::BADGE_BN,
         Platform::Lichii => config::BADGE_LICHII,
+        Platform::Recomp => config::BADGE_RECOMP,
         Platform::Gog => config::BADGE_GOG,
         Platform::Epic => config::BADGE_EPIC,
     }
@@ -341,6 +342,7 @@ pub fn build_filter_tabs(all_games: &[Game]) -> Vec<FilterTab> {
         Platform::Battlenet,
         Platform::Lutris,
         Platform::Lichii,
+        Platform::Recomp,
         Platform::Gog,
         Platform::Epic,
     ] {
@@ -1925,6 +1927,35 @@ impl Sidebar {
             badge_h = badge_h.max(bh as i32);
         }
 
+        if game.multiplayer_note.is_some() {
+            if let Ok((tw, th)) = fonts.size_of(badge_pt, true, "MULTIPLAYER") {
+                let bw = tw + 12;
+                let bh = th + 6;
+                if bx + bw as i32 <= rx + w - pad {
+                    canvas.set_draw_color(Color::RGBA(
+                        config::CYAN.0,
+                        config::CYAN.1,
+                        config::CYAN.2,
+                        text_alpha,
+                    ));
+                    let _ = canvas.fill_rect(Rect::new(bx, y, bw, bh));
+                    let _ = fonts.draw_text(
+                        canvas,
+                        tc,
+                        badge_pt,
+                        true,
+                        "MULTIPLAYER",
+                        Color::RGBA(0, 0, 0, text_alpha),
+                        bx + 6,
+                        y + 3,
+                        false,
+                    );
+                    bx += bw as i32 + 6;
+                    badge_h = badge_h.max(bh as i32);
+                }
+            }
+        }
+
         if is_running {
             if let Ok((tw, th)) = fonts.size_of(badge_pt, true, "RUNNING") {
                 let bw = tw + 12;
@@ -2127,6 +2158,40 @@ impl Sidebar {
         let footer_top_y = ry + h - f1_h - 10;
         let links_top_y = footer_top_y - links_total_h;
         let meta_max_y = links_top_y - 10;
+
+        // ── Multiplayer Note ─────────────────────────────────────────────────
+        if let Some(ref mp_note) = game.multiplayer_note {
+            if y + fonts.height(meta_pt, false) <= meta_max_y {
+                let mp_lines = {
+                    let mf = fonts.get_font(hint_pt, false);
+                    wrap_text_clamped(mp_note, mf, inner_w as u32, 2)
+                };
+                for line in &mp_lines {
+                    if y + fonts.height(hint_pt, false) > meta_max_y {
+                        break;
+                    }
+                    if let Some((_, th)) = fonts.draw_text(
+                        canvas,
+                        tc,
+                        hint_pt,
+                        false,
+                        line,
+                        Color::RGBA(
+                            config::BADGE_RECOMP.0,
+                            config::BADGE_RECOMP.1,
+                            config::BADGE_RECOMP.2,
+                            text_alpha,
+                        ),
+                        rx + pad,
+                        y,
+                        false,
+                    ) {
+                        y += th as i32 + 3;
+                    }
+                }
+                y += 4;
+            }
+        }
 
         // ── Year + IGDB Rating ───────────────────────────────────────────────
         let igdb_meta = igdb::get_cached_metadata(&game.slug);
@@ -2466,6 +2531,7 @@ impl Sidebar {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailsAction {
     Launch,
+    LaunchVodka,
     FocusRunning,
     StopRunning,
     ToggleFavorite,
@@ -2480,6 +2546,7 @@ pub enum DetailsResult {
     None,
     Close,
     Launch(Game),
+    LaunchVodka(Game),
     FocusRunning(RunningInfo),
     StopRunning(RunningInfo, String),
     Toast(String, bool), // (message, should_close)
@@ -2547,6 +2614,9 @@ impl DetailsOverlay {
         if is_running {
             actions.push(("Focus running game", DetailsAction::FocusRunning));
             actions.push(("Stop running game", DetailsAction::StopRunning));
+        } else if g.slug == "grand-theft-auto-vi" {
+            actions.push(("Launch game (PengVIn)", DetailsAction::Launch));
+            actions.push(("Launch GTA VI (VODKA)", DetailsAction::LaunchVodka));
         } else {
             actions.push(("Launch game", DetailsAction::Launch));
         }
@@ -2641,6 +2711,7 @@ impl DetailsOverlay {
 
         match act {
             DetailsAction::Launch => DetailsResult::Launch(game),
+            DetailsAction::LaunchVodka => DetailsResult::LaunchVodka(game),
             DetailsAction::FocusRunning => {
                 if let Some(info) = running {
                     DetailsResult::FocusRunning(info)
@@ -2865,6 +2936,32 @@ impl DetailsOverlay {
             bx += bw as i32 + 8;
             bh_row = bh_row.max(bh as i32);
         }
+        if game.multiplayer_note.is_some() {
+            if let Ok((tw, th)) = fonts.size_of(11, true, "MULTIPLAYER") {
+                let bw = tw + 12;
+                let bh = th + 6;
+                canvas.set_draw_color(Color::RGBA(
+                    config::CYAN.0,
+                    config::CYAN.1,
+                    config::CYAN.2,
+                    alpha,
+                ));
+                let _ = canvas.fill_rect(Rect::new(bx, ry, bw, bh));
+                let _ = fonts.draw_text(
+                    canvas,
+                    tc,
+                    11,
+                    true,
+                    "MULTIPLAYER",
+                    Color::RGBA(0, 0, 0, alpha),
+                    bx + 6,
+                    ry + 3,
+                    false,
+                );
+                bx += bw as i32 + 8;
+                bh_row = bh_row.max(bh as i32);
+            }
+        }
         if is_running {
             if let Ok((tw, th)) = fonts.size_of(11, true, "RUNNING") {
                 let bw = tw + 12;
@@ -2886,7 +2983,10 @@ impl DetailsOverlay {
                 bh_row = bh_row.max(bh as i32);
             }
         }
-        if game.launch_via_lutris && game.platform != Platform::Lutris {
+        if game.launch_via_lutris
+            && game.platform != Platform::Lutris
+            && game.platform != Platform::Recomp
+        {
             if let Some((tw, th)) = fonts.draw_text(
                 canvas,
                 tc,
@@ -2991,6 +3091,31 @@ impl DetailsOverlay {
                 false,
                 &trimmed,
                 Color::RGBA(config::CYAN.0, config::CYAN.1, config::CYAN.2, alpha),
+                rx,
+                ry,
+                false,
+            ) {
+                ry += th as i32 + 6;
+            }
+        }
+
+        if let Some(ref mp_note) = game.multiplayer_note {
+            let trimmed = {
+                let mf = fonts.get_font(meta_pt, false);
+                truncate_ellipsis(mp_note, mf, rw as u32)
+            };
+            if let Some((_, th)) = fonts.draw_text(
+                canvas,
+                tc,
+                meta_pt,
+                false,
+                &trimmed,
+                Color::RGBA(
+                    config::BADGE_RECOMP.0,
+                    config::BADGE_RECOMP.1,
+                    config::BADGE_RECOMP.2,
+                    alpha,
+                ),
                 rx,
                 ry,
                 false,

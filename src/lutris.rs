@@ -279,6 +279,28 @@ fn import_from_pga(db_path: &Path) -> Vec<Game> {
             }
         }
 
+        let mut multiplayer_note: Option<String> = None;
+        let dir_low = directory.to_lowercase();
+        let is_recomp = runner == "linux"
+            && (dir_low.contains("shipofharkinian")
+                || dir_low.contains("totk-recomp")
+                || dir_low.contains("recomp")
+                || norm_slug == "the-legend-of-zelda-ocarina-of-time"
+                || norm_slug == "the-legend-of-zelda-tears-of-the-kingdom"
+                || norm_slug == "grand-theft-auto-vi");
+        if is_recomp {
+            platform = Platform::Recomp;
+            if dir_low.contains("shipofharkinian")
+                || norm_slug == "the-legend-of-zelda-ocarina-of-time"
+            {
+                multiplayer_note = Some("multiplayer · anchor co-op (room hyrule-666)".to_string());
+            } else if dir_low.contains("totk-recomp")
+                || norm_slug == "the-legend-of-zelda-tears-of-the-kingdom"
+            {
+                multiplayer_note = Some("multiplayer · lan co-op (deathcoil:5577)".to_string());
+            }
+        }
+
         let steam_appid = if runner == "steam" {
             extract_digits_4plus(&norm_slug).or_else(|| extract_digits_4plus(&cfg_path))
         } else {
@@ -305,6 +327,7 @@ fn import_from_pga(db_path: &Path) -> Vec<Game> {
             playtime_minutes: playtime,
             last_played: lastplayed,
             year,
+            multiplayer_note,
             launch_via_lutris: true,
             lutris_launch_id: Some(id),
             mtime: id as f64,

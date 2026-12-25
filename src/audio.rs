@@ -1,11 +1,53 @@
 use std::f64::consts::PI;
-
+use std::fs;
 use std::time::{Duration, Instant};
 
 use sdl2::audio::{AudioQueue, AudioSpecDesired};
 use sdl2::AudioSubsystem;
 
 use crate::config::{self, ConfigVal};
+
+const SHADOW_BOLT_LAUNCH_WAV: &[u8] = include_bytes!("../assets/sounds/shadow_bolt_launch.wav");
+
+fn parse_wav_s16_le(bytes: &[u8]) -> Option<Vec<i16>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(size).min(bytes.len());
+        if id == b"data" {
+            let mut samples = Vec::with_capacity((data_end - data_start) / 2);
+            let mut i = data_start;
+            while i + 1 < data_end {
+                samples.push(i16::from_le_bytes([bytes[i], bytes[i + 1]]));
+                i += 2;
+            }
+            return if samples.is_empty() { None } else { Some(samples) };
+        }
+        pos = data_start + size + (size & 1);
+    }
+    None
+}
+
+fn load_launch_sound() -> Vec<i16> {
+    let custom = config::config_dir().join("launch.wav");
+    if let Ok(raw) = fs::read(&custom) {
+        if let Some(pcm) = parse_wav_s16_le(&raw) {
+            return pcm;
+        }
+    }
+    parse_wav_s16_le(SHADOW_BOLT_LAUNCH_WAV)
+        .unwrap_or_else(|| SoundSystem::synth_sine(22050, 0.22, 440.0, 880.0, 0.16, 0.35))
+}
 
 pub struct SoundSystem {
     queue: Option<AudioQueue<i16>>,
@@ -36,7 +78,7 @@ impl SoundSystem {
             muted: config::get_bool("general", "muted"),
             playing_until: None,
             nav_tick: Self::synth_sine(22050, 0.028, 340.0, 340.0, 0.10, 0.55),
-            launch_confirm: Self::synth_sine(22050, 0.22, 440.0, 880.0, 0.16, 0.35),
+            launch_confirm: load_launch_sound(),
             details_confirm: Self::synth_sine(22050, 0.085, 220.0, 260.0, 0.11, 0.5),
             toggle_blip: Self::synth_sine(22050, 0.055, 520.0, 660.0, 0.10, 0.5),
             back_thud: Self::synth_sine(22050, 0.12, 170.0, 120.0, 0.13, 0.6),
@@ -133,6 +175,9 @@ impl SoundSystem {
     }
 
     pub fn play_launch(&mut self) {
+        if let Some(ref q) = self.queue {
+            q.clear();
+        }
         let buf = self.launch_confirm.clone();
         self.play(&buf);
     }

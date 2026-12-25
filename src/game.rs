@@ -11,6 +11,7 @@ pub enum Platform {
     Gog,
     Epic,
     Lichii,
+    Recomp,
 }
 
 impl Platform {
@@ -22,6 +23,7 @@ impl Platform {
             Platform::Gog => "gog",
             Platform::Epic => "epic",
             Platform::Lichii => "lichii",
+            Platform::Recomp => "recomp",
         }
     }
 
@@ -33,6 +35,7 @@ impl Platform {
             Platform::Gog => "GOG",
             Platform::Epic => "Epic",
             Platform::Lichii => "Lichii",
+            Platform::Recomp => "Recomp",
         }
     }
 }
@@ -60,6 +63,7 @@ pub struct Game {
     pub playtime_minutes: i64,
     pub last_played: i64,
     pub year: Option<i64>,
+    pub multiplayer_note: Option<String>,
 
     // Launch override
     pub launch_via_lutris: bool,

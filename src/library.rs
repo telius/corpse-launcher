@@ -153,6 +153,7 @@ fn merge(steam_games: Vec<Game>, lutris_games: Vec<Game>, lichii_games: Vec<Game
                 playtime_minutes: sg.playtime_minutes.max(lg.playtime_minutes),
                 last_played: sg.last_played.max(lg.last_played),
                 year: sg.year.or(lg.year),
+                multiplayer_note: lg.multiplayer_note.clone().or_else(|| sg.multiplayer_note.clone()),
                 launch_via_lutris: true,
                 lutris_launch_id: lg.lutris_id,
                 mtime: sg.mtime.max(lg.mtime),

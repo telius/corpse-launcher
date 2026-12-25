@@ -25,6 +25,7 @@ pub const BADGE_STEAM: ColorTuple = (102, 192, 234);
 pub const BADGE_LUTRIS: ColorTuple = (255, 167, 38);
 pub const BADGE_BN: ColorTuple = (0, 164, 255);
 pub const BADGE_LICHII: ColorTuple = (255, 76, 98);
+pub const BADGE_RECOMP: ColorTuple = (46, 229, 157);
 pub const BADGE_GOG: ColorTuple = (182, 120, 255);
 pub const BADGE_EPIC: ColorTuple = (200, 205, 220);
 
